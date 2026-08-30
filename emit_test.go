@@ -1,0 +1,943 @@
+package emit_test
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/go-emit/emit"
+)
+
+// --- helpers ----------------------------------------------------------------
+
+func newBus(t *testing.T, opts ...emit.Option) *emit.Bus {
+	t.Helper()
+	b := emit.New(opts...)
+	t.Cleanup(b.Close)
+	return b
+}
+
+// --- basic publish/subscribe ------------------------------------------------
+
+func TestPublishSubscribe(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[string](b, "greet")
+
+	var got string
+	topic.Subscribe(func(_ context.Context, s string) error {
+		got = s
+		return nil
+	})
+
+	if err := topic.Publish(context.Background(), "hello"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got != "hello" {
+		t.Errorf("got %q, want %q", got, "hello")
+	}
+}
+
+func TestMultipleSubscribers(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "multi")
+
+	const nSubs = 5
+	var count atomic.Int32
+	for range nSubs {
+		topic.Subscribe(func(_ context.Context, _ int) error {
+			count.Add(1)
+			return nil
+		})
+	}
+
+	topic.Publish(context.Background(), 1)
+
+	if got := count.Load(); got != nSubs {
+		t.Errorf("got %d handler calls, want %d", got, nSubs)
+	}
+}
+
+func TestNoSubscribers(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "empty")
+	if err := topic.Publish(context.Background(), 1); err != nil {
+		t.Errorf("unexpected error with no subscribers: %v", err)
+	}
+}
+
+// --- unsubscribe ------------------------------------------------------------
+
+func TestUnsubscribe(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "unsub")
+
+	var count atomic.Int32
+	sub := topic.Subscribe(func(_ context.Context, _ int) error {
+		count.Add(1)
+		return nil
+	})
+
+	topic.Publish(context.Background(), 1)
+	sub.Unsubscribe()
+	topic.Publish(context.Background(), 2)
+	topic.Publish(context.Background(), 3)
+
+	if count.Load() != 1 {
+		t.Errorf("handler called %d times after unsubscribe, want 1", count.Load())
+	}
+	if topic.Len() != 0 {
+		t.Errorf("Len() = %d after unsubscribe, want 0", topic.Len())
+	}
+}
+
+func TestUnsubscribeIdempotent(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "idempotent")
+	sub := topic.Subscribe(func(_ context.Context, _ int) error { return nil })
+
+	// Must not panic on repeated calls.
+	sub.Unsubscribe()
+	sub.Unsubscribe()
+	sub.Unsubscribe()
+}
+
+func TestNilSubscriptionUnsubscribe(t *testing.T) {
+	var s *emit.Subscription
+	s.Unsubscribe() // must not panic
+}
+
+// --- SubscribeOnce ----------------------------------------------------------
+
+func TestSubscribeOnce(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "once")
+
+	var count atomic.Int32
+	topic.SubscribeOnce(func(_ context.Context, _ int) error {
+		count.Add(1)
+		return nil
+	})
+
+	for range 5 {
+		topic.Publish(context.Background(), 0)
+	}
+	if count.Load() != 1 {
+		t.Errorf("once handler called %d times, want exactly 1", count.Load())
+	}
+}
+
+// TestSubscribeOnceConcurrent verifies at-most-once delivery under concurrent
+// Publish calls — this is the tricky case that requires atomic CAS, not a mutex.
+func TestSubscribeOnceConcurrent(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "once-concurrent")
+
+	var count atomic.Int32
+	topic.SubscribeOnce(func(_ context.Context, _ int) error {
+		count.Add(1)
+		return nil
+	})
+
+	const goroutines = 100
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	start := make(chan struct{})
+	for range goroutines {
+		go func() {
+			defer wg.Done()
+			<-start
+			topic.Publish(context.Background(), 1)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if n := count.Load(); n != 1 {
+		t.Errorf("once handler fired %d times under concurrent publish, want exactly 1", n)
+	}
+}
+
+// --- priority ---------------------------------------------------------------
+
+func TestPriority(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "priority")
+
+	var mu sync.Mutex
+	var order []int
+
+	record := func(p int) emit.HandlerFunc[int] {
+		return func(_ context.Context, _ int) error {
+			mu.Lock()
+			order = append(order, p)
+			mu.Unlock()
+			return nil
+		}
+	}
+
+	topic.Subscribe(record(1), emit.WithPriority(1))
+	topic.Subscribe(record(3), emit.WithPriority(3))
+	topic.Subscribe(record(2), emit.WithPriority(2))
+
+	topic.Publish(context.Background(), 0)
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []int{3, 2, 1}
+	if len(order) != len(want) {
+		t.Fatalf("got order %v, want %v", order, want)
+	}
+	for i := range want {
+		if order[i] != want[i] {
+			t.Errorf("position %d: got priority %d, want %d", i, order[i], want[i])
+		}
+	}
+}
+
+// --- error handling ---------------------------------------------------------
+
+func TestHandlerError(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "errs")
+
+	sentinel := errors.New("handler failed")
+	topic.Subscribe(func(_ context.Context, _ int) error { return sentinel })
+
+	err := topic.Publish(context.Background(), 1)
+	if err == nil {
+		t.Fatal("expected error from Publish, got nil")
+	}
+
+	var pe *emit.PublishError
+	if !errors.As(err, &pe) {
+		t.Fatalf("expected *emit.PublishError, got %T: %v", err, err)
+	}
+	if len(pe.Errors) != 1 {
+		t.Fatalf("expected 1 handler error, got %d", len(pe.Errors))
+	}
+	if !errors.Is(pe.Errors[0].Err, sentinel) {
+		t.Errorf("expected sentinel in error chain, got %v", pe.Errors[0].Err)
+	}
+}
+
+func TestAllHandlersRunOnError(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "all-run")
+
+	var count atomic.Int32
+	for range 3 {
+		topic.Subscribe(func(_ context.Context, _ int) error {
+			count.Add(1)
+			return errors.New("oops")
+		})
+	}
+
+	err := topic.Publish(context.Background(), 1)
+	var pe *emit.PublishError
+	if !errors.As(err, &pe) {
+		t.Fatalf("expected *emit.PublishError")
+	}
+	if len(pe.Errors) != 3 {
+		t.Errorf("expected 3 errors (all handlers ran), got %d", len(pe.Errors))
+	}
+	if count.Load() != 3 {
+		t.Errorf("expected 3 handler calls, got %d", count.Load())
+	}
+}
+
+// --- timeout ----------------------------------------------------------------
+
+func TestHandlerTimeout(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "timeout")
+
+	topic.Subscribe(func(ctx context.Context, _ int) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+			return nil
+		}
+	}, emit.WithTimeout(50*time.Millisecond))
+
+	err := topic.Publish(context.Background(), 1)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expected DeadlineExceeded in error chain, got %v", err)
+	}
+}
+
+// --- panic recovery ---------------------------------------------------------
+
+func TestPanicRecovery(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		recovered any
+	)
+
+	b := newBus(t, emit.WithRecover(func(_ string, _ uint64, p any) {
+		mu.Lock()
+		recovered = p
+		mu.Unlock()
+	}))
+	topic := emit.NewTopic[int](b, "panic")
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		panic("boom")
+	})
+
+	err := topic.Publish(context.Background(), 1)
+	if err == nil {
+		t.Fatal("expected error from panicking handler")
+	}
+	if !errors.Is(err, emit.ErrHandlerPanic) {
+		t.Errorf("expected ErrHandlerPanic in chain, got %v", err)
+	}
+
+	mu.Lock()
+	if recovered == nil {
+		t.Error("recover callback was not called")
+	}
+	mu.Unlock()
+}
+
+func TestPanicWithoutRecoverPropagates(t *testing.T) {
+	b := newBus(t) // no WithRecover
+	topic := emit.NewTopic[int](b, "panic-prop")
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		panic("propagated")
+	})
+
+	defer func() {
+		if r := recover(); r == nil {
+			t.Error("expected panic to propagate to caller of Publish")
+		}
+	}()
+	topic.Publish(context.Background(), 1)
+}
+
+// TestAsyncPanicWithoutRecoverDoesNotCrash verifies that a panicking async
+// handler does not kill the worker goroutine even when WithRecover is not set.
+// The panic must be converted to an ErrHandlerPanic error and delivered to the
+// WithErrorHandler callback.
+func TestAsyncPanicWithoutRecoverDoesNotCrash(t *testing.T) {
+	b := emit.New() // intentionally no WithRecover
+	topic := emit.NewTopic[int](b, "async-panic-no-recover")
+
+	errCh := make(chan error, 1)
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		panic("async boom")
+	}, emit.WithAsync(4), emit.WithErrorHandler(func(err error) {
+		select {
+		case errCh <- err:
+		default:
+		}
+	}))
+
+	topic.Publish(context.Background(), 1)
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, emit.ErrHandlerPanic) {
+			t.Errorf("expected ErrHandlerPanic, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("timed out waiting for async panic error — worker may have crashed")
+	}
+
+	b.Close()
+}
+
+// --- async dispatch ---------------------------------------------------------
+
+func TestAsyncSubscribe(t *testing.T) {
+	b := emit.New()
+	topic := emit.NewTopic[int](b, "async")
+
+	var count atomic.Int32
+	const total = 5
+	done := make(chan struct{})
+
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		if count.Add(1) == total {
+			close(done)
+		}
+		return nil
+	}, emit.WithAsync(16))
+
+	for i := range total {
+		topic.Publish(context.Background(), i)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("async handlers did not complete: received %d/%d", count.Load(), total)
+	}
+
+	b.Close() // waits for worker to drain
+}
+
+func TestAsyncBufferFullDrops(t *testing.T) {
+	b := emit.New()
+	topic := emit.NewTopic[int](b, "drop")
+
+	var dropCount atomic.Int32
+	stats := &emit.Stats{}
+
+	b2 := emit.New(emit.WithMetrics(stats))
+	topic2 := emit.NewTopic[int](b2, "drop2")
+
+	block := make(chan struct{})
+	topic2.Subscribe(func(_ context.Context, _ int) error {
+		<-block // block indefinitely so the buffer fills
+		return nil
+	}, emit.WithAsync(1),
+		emit.WithErrorHandler(func(err error) {
+			if errors.Is(err, emit.ErrBufferFull) {
+				dropCount.Add(1)
+			}
+		}),
+	)
+
+	// One event fills the buffer; the rest are dropped.
+	for range 10 {
+		topic2.Publish(context.Background(), 1)
+	}
+	close(block)
+	b2.Close()
+
+	if dropCount.Load() == 0 {
+		t.Error("expected at least one dropped event")
+	}
+	_ = topic
+	_ = b
+	b.Close()
+}
+
+// --- bus lifecycle ----------------------------------------------------------
+
+func TestBusClosed(t *testing.T) {
+	b := emit.New()
+	topic := emit.NewTopic[int](b, "closed")
+	b.Close()
+
+	if err := topic.Publish(context.Background(), 1); !errors.Is(err, emit.ErrBusClosed) {
+		t.Errorf("expected ErrBusClosed after Close, got %v", err)
+	}
+	if !b.IsClosed() {
+		t.Error("IsClosed() should return true after Close")
+	}
+}
+
+func TestBusCloseIdempotent(t *testing.T) {
+	b := emit.New()
+	b.Close()
+	b.Close() // must not panic or deadlock
+}
+
+func TestBusCloseWaitsForAsync(t *testing.T) {
+	b := emit.New()
+	topic := emit.NewTopic[int](b, "close-drain")
+
+	const total = 20
+	var count atomic.Int32
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		time.Sleep(5 * time.Millisecond)
+		count.Add(1)
+		return nil
+	}, emit.WithAsync(total))
+
+	for range total {
+		topic.Publish(context.Background(), 1)
+	}
+
+	b.Close() // must block until all 20 are processed
+
+	if count.Load() != total {
+		t.Errorf("Close returned before all async handlers completed: processed %d/%d", count.Load(), total)
+	}
+}
+
+// --- type safety ------------------------------------------------------------
+
+func TestTopicTypeMismatch(t *testing.T) {
+	b := newBus(t)
+	emit.NewTopic[int](b, "typed")
+
+	defer func() {
+		if r := recover(); r == nil {
+			t.Error("expected panic on type mismatch, got none")
+		}
+	}()
+	emit.NewTopic[string](b, "typed") // must panic
+}
+
+func TestTopicSameTypeSameBus(t *testing.T) {
+	b := newBus(t)
+	t1 := emit.NewTopic[int](b, "same")
+	t2 := emit.NewTopic[int](b, "same")
+	if t1 != t2 {
+		t.Error("expected the same *TypedTopic instance for the same name+type")
+	}
+}
+
+func TestTopicName(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "my.topic")
+	if topic.Name() != "my.topic" {
+		t.Errorf("Name() = %q, want %q", topic.Name(), "my.topic")
+	}
+}
+
+// --- concurrency (run with -race) -------------------------------------------
+
+func TestConcurrentPublishSubscribeUnsubscribe(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "race")
+
+	const goroutines = 20
+	var wg sync.WaitGroup
+	wg.Add(goroutines * 3)
+
+	// Publishers
+	for range goroutines {
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				topic.Publish(context.Background(), 1)
+			}
+		}()
+	}
+
+	// Subscribe-then-unsubscribe cycles
+	for range goroutines {
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				sub := topic.Subscribe(func(_ context.Context, _ int) error { return nil })
+				sub.Unsubscribe()
+			}
+		}()
+	}
+
+	// Long-lived subscribers
+	for range goroutines {
+		go func() {
+			defer wg.Done()
+			subs := make([]*emit.Subscription, 5)
+			for i := range subs {
+				subs[i] = topic.Subscribe(func(_ context.Context, _ int) error { return nil })
+			}
+			for _, s := range subs {
+				s.Unsubscribe()
+			}
+		}()
+	}
+
+	wg.Wait()
+}
+
+// --- middleware (Use) -------------------------------------------------------
+
+func TestMiddlewareApplied(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "mw-basic")
+
+	var order []string
+	topic.Use(func(next emit.HandlerFunc[int]) emit.HandlerFunc[int] {
+		return func(ctx context.Context, v int) error {
+			order = append(order, "before")
+			err := next(ctx, v)
+			order = append(order, "after")
+			return err
+		}
+	})
+
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		order = append(order, "handler")
+		return nil
+	})
+
+	topic.Publish(context.Background(), 1)
+
+	want := []string{"before", "handler", "after"}
+	if len(order) != len(want) {
+		t.Fatalf("got order %v, want %v", order, want)
+	}
+	for i := range want {
+		if order[i] != want[i] {
+			t.Errorf("position %d: got %q, want %q", i, order[i], want[i])
+		}
+	}
+}
+
+func TestMiddlewareOutermostFirst(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "mw-order")
+
+	var order []string
+	wrap := func(label string) emit.MiddlewareFunc[int] {
+		return func(next emit.HandlerFunc[int]) emit.HandlerFunc[int] {
+			return func(ctx context.Context, v int) error {
+				order = append(order, label+"-in")
+				err := next(ctx, v)
+				order = append(order, label+"-out")
+				return err
+			}
+		}
+	}
+
+	topic.Use(wrap("A"), wrap("B"))
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		order = append(order, "H")
+		return nil
+	})
+
+	topic.Publish(context.Background(), 0)
+
+	// A is outermost: A-in → B-in → H → B-out → A-out
+	want := []string{"A-in", "B-in", "H", "B-out", "A-out"}
+	if len(order) != len(want) {
+		t.Fatalf("got %v, want %v", order, want)
+	}
+	for i := range want {
+		if order[i] != want[i] {
+			t.Errorf("[%d] got %q, want %q", i, order[i], want[i])
+		}
+	}
+}
+
+func TestMiddlewareNotRetroactive(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "mw-noretro")
+
+	var mwCalled atomic.Int32
+	mw := func(next emit.HandlerFunc[int]) emit.HandlerFunc[int] {
+		return func(ctx context.Context, v int) error {
+			mwCalled.Add(1)
+			return next(ctx, v)
+		}
+	}
+
+	// Subscribe BEFORE Use — must not get the middleware.
+	topic.Subscribe(func(_ context.Context, _ int) error { return nil })
+	topic.Use(mw)
+	// Subscribe AFTER Use — must get the middleware.
+	topic.Subscribe(func(_ context.Context, _ int) error { return nil })
+
+	topic.Publish(context.Background(), 1)
+
+	if mwCalled.Load() != 1 {
+		t.Errorf("middleware called %d times, want 1 (only post-Use subscriber)", mwCalled.Load())
+	}
+}
+
+func TestMiddlewareUseFluentChain(t *testing.T) {
+	b := newBus(t)
+	// Use returns *TypedTopic so callers can chain Use+Subscribe.
+	var called atomic.Int32
+	emit.NewTopic[int](b, "mw-fluent").
+		Use(func(next emit.HandlerFunc[int]) emit.HandlerFunc[int] {
+			return func(ctx context.Context, v int) error { return next(ctx, v) }
+		}).
+		Subscribe(func(_ context.Context, _ int) error {
+			called.Add(1)
+			return nil
+		})
+	emit.NewTopic[int](b, "mw-fluent").Publish(context.Background(), 1)
+	if called.Load() != 1 {
+		t.Error("handler not called via fluent chain")
+	}
+	b.Close()
+}
+
+// --- Drain ------------------------------------------------------------------
+
+func TestDrainSyncTopicIsNoop(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "drain-sync")
+	topic.Subscribe(func(_ context.Context, _ int) error { return nil })
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := topic.Drain(ctx); err != nil {
+		t.Errorf("Drain on sync topic: %v", err)
+	}
+}
+
+func TestDrainWaitsForAsyncBacklog(t *testing.T) {
+	b := emit.New()
+	defer b.Close()
+	topic := emit.NewTopic[int](b, "drain-async")
+
+	const total = 20
+	var count atomic.Int32
+
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		time.Sleep(2 * time.Millisecond)
+		count.Add(1)
+		return nil
+	}, emit.WithAsync(total))
+
+	for range total {
+		topic.Publish(context.Background(), 1)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	if err := topic.Drain(ctx); err != nil {
+		t.Fatalf("Drain returned error: %v", err)
+	}
+
+	if count.Load() != total {
+		t.Errorf("after Drain: %d/%d events processed", count.Load(), total)
+	}
+}
+
+func TestDrainContextCancelled(t *testing.T) {
+	b := emit.New()
+	topic := emit.NewTopic[int](b, "drain-cancel")
+
+	block := make(chan struct{})
+
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		<-block
+		return nil
+	}, emit.WithAsync(4))
+
+	topic.Publish(context.Background(), 1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	err := topic.Drain(ctx)
+
+	// Unblock the handler BEFORE Bus.Close; otherwise Close deadlocks because
+	// the worker goroutine is stuck inside the handler.
+	close(block)
+	b.Close()
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expected DeadlineExceeded, got %v", err)
+	}
+}
+
+// --- Bus.WaitAsync ----------------------------------------------------------
+
+func TestBusWaitAsync(t *testing.T) {
+	b := emit.New()
+
+	t1 := emit.NewTopic[int](b, "wait-1")
+	t2 := emit.NewTopic[int](b, "wait-2")
+
+	var c1, c2 atomic.Int32
+
+	t1.Subscribe(func(_ context.Context, _ int) error {
+		time.Sleep(5 * time.Millisecond)
+		c1.Add(1)
+		return nil
+	}, emit.WithAsync(8))
+
+	t2.Subscribe(func(_ context.Context, _ int) error {
+		time.Sleep(5 * time.Millisecond)
+		c2.Add(1)
+		return nil
+	}, emit.WithAsync(8))
+
+	for range 5 {
+		t1.Publish(context.Background(), 1)
+		t2.Publish(context.Background(), 2)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	if err := b.WaitAsync(ctx); err != nil {
+		t.Fatalf("WaitAsync: %v", err)
+	}
+
+	if c1.Load() != 5 || c2.Load() != 5 {
+		t.Errorf("after WaitAsync: topic1=%d topic2=%d, want 5 each", c1.Load(), c2.Load())
+	}
+
+	b.Close()
+}
+
+func TestBusWaitAsyncDoesNotClose(t *testing.T) {
+	b := emit.New()
+	defer b.Close()
+	topic := emit.NewTopic[int](b, "wait-nocl")
+
+	var count atomic.Int32
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		count.Add(1)
+		return nil
+	}, emit.WithAsync(8))
+
+	topic.Publish(context.Background(), 1)
+	b.WaitAsync(context.Background())
+
+	// Bus is NOT closed; subsequent publishes must succeed.
+	if err := topic.Publish(context.Background(), 2); err != nil {
+		t.Errorf("publish after WaitAsync: %v", err)
+	}
+	b.WaitAsync(context.Background())
+
+	if count.Load() != 2 {
+		t.Errorf("got %d, want 2", count.Load())
+	}
+}
+
+// --- built-in middleware ----------------------------------------------------
+
+func TestLogMiddleware(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "log-mw")
+
+	var logged []int
+	topic.Use(emit.LogMiddleware[int](func(_ context.Context, v int, err error) {
+		if err == nil {
+			logged = append(logged, v)
+		}
+	}))
+	topic.Subscribe(func(_ context.Context, _ int) error { return nil })
+
+	topic.Publish(context.Background(), 10)
+	topic.Publish(context.Background(), 20)
+
+	if len(logged) != 2 || logged[0] != 10 || logged[1] != 20 {
+		t.Errorf("logged = %v, want [10 20]", logged)
+	}
+}
+
+func TestRecoverMiddleware(t *testing.T) {
+	b := newBus(t) // no WithRecover on bus
+	topic := emit.NewTopic[int](b, "recover-mw")
+
+	var gotPanic any
+	topic.Use(emit.RecoverMiddleware[int](func(_ int, p any) error {
+		gotPanic = p
+		return errors.New("recovered")
+	}))
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		panic("oops")
+	})
+
+	err := topic.Publish(context.Background(), 1)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if gotPanic == nil {
+		t.Error("recover callback not invoked")
+	}
+}
+
+func TestRecoverMiddlewareNilCallback(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "recover-nil")
+
+	topic.Use(emit.RecoverMiddleware[int](nil))
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		panic("oops")
+	})
+
+	err := topic.Publish(context.Background(), 1)
+	if !errors.Is(err, emit.ErrHandlerPanic) {
+		t.Errorf("expected ErrHandlerPanic, got %v", err)
+	}
+}
+
+func TestRetryMiddlewareSucceedsOnRetry(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "retry-mw")
+
+	var attempts atomic.Int32
+	topic.Use(emit.RetryMiddleware[int](3, 0))
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		n := attempts.Add(1)
+		if n < 3 {
+			return errors.New("not yet")
+		}
+		return nil
+	})
+
+	if err := topic.Publish(context.Background(), 1); err != nil {
+		t.Errorf("unexpected error: %v", err)
+	}
+	if attempts.Load() != 3 {
+		t.Errorf("attempts = %d, want 3", attempts.Load())
+	}
+}
+
+func TestRetryMiddlewareExhausted(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "retry-exhaust")
+
+	var attempts atomic.Int32
+	topic.Use(emit.RetryMiddleware[int](3, 0))
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		attempts.Add(1)
+		return errors.New("always fail")
+	})
+
+	err := topic.Publish(context.Background(), 1)
+	if err == nil {
+		t.Fatal("expected error after exhausted retries")
+	}
+	if attempts.Load() != 3 {
+		t.Errorf("attempts = %d, want 3", attempts.Load())
+	}
+}
+
+func TestRetryMiddlewareRespectsContext(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "retry-ctx")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // cancel immediately
+
+	topic.Use(emit.RetryMiddleware[int](5, 100*time.Millisecond))
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		return errors.New("fail")
+	})
+
+	err := topic.Publish(ctx, 1)
+	// Either the handler fails before the first sleep or we see context.Canceled.
+	if err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+// --- metrics ----------------------------------------------------------------
+
+func TestStats(t *testing.T) {
+	stats := &emit.Stats{}
+	b := emit.New(emit.WithMetrics(stats))
+	defer b.Close()
+
+	topic := emit.NewTopic[int](b, "stats")
+	sentinel := errors.New("stat error")
+	topic.Subscribe(func(_ context.Context, _ int) error { return nil })
+	topic.Subscribe(func(_ context.Context, _ int) error { return sentinel })
+
+	topic.Publish(context.Background(), 1)
+	topic.Publish(context.Background(), 2)
+
+	snap := stats.Snapshot()
+	if snap.Published != 2 {
+		t.Errorf("Published = %d, want 2", snap.Published)
+	}
+	if snap.Handled != 4 { // 2 handlers × 2 publishes
+		t.Errorf("Handled = %d, want 4", snap.Handled)
+	}
+	if snap.Errors != 2 { // error handler × 2 publishes
+		t.Errorf("Errors = %d, want 2", snap.Errors)
+	}
+	ts := snap.ByTopic["stats"]
+	if ts.Published != 2 {
+		t.Errorf("ByTopic[stats].Published = %d, want 2", ts.Published)
+	}
+}

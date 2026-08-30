@@ -1,0 +1,56 @@
+name: Release
+
+# Triggered when a semver tag is pushed: git tag v0.2.0 && git push --tags
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]*"
+
+permissions:
+  contents: write  # needed to create the GitHub Release
+
+jobs:
+  release:
+    name: Create Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # full history for release notes
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: true
+
+      # Gate: tests must pass before a release is created.
+      - name: Test
+        run: go test -race -count=1 ./...
+
+      # Extract the section for this tag from CHANGELOG.md and use it as
+      # the release body. Falls back to auto-generated notes if not found.
+      - name: Extract release notes
+        id: notes
+        run: |
+          TAG=${GITHUB_REF_NAME}
+          # Find the block between "## [$TAG]" and the next "## [" header.
+          NOTES=$(awk "/^## \[${TAG#v}\]/,/^## \[/" CHANGELOG.md \
+                  | head -n -1 | tail -n +2)
+          if [ -z "$NOTES" ]; then
+            echo "body=" >> "$GITHUB_OUTPUT"
+            echo "generate_release_notes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "body<<EOF" >> "$GITHUB_OUTPUT"
+            echo "$NOTES" >> "$GITHUB_OUTPUT"
+            echo "EOF" >> "$GITHUB_OUTPUT"
+            echo "generate_release_notes=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body: ${{ steps.notes.outputs.body }}
+          generate_release_notes: ${{ steps.notes.outputs.generate_release_notes }}
+          # For a Go library there are no build artifacts to attach.
+          # The module is consumed directly from the VCS tag by `go get`.
