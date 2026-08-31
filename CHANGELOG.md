@@ -8,7 +8,7 @@ This project follows [Semantic Versioning](https://semver.org/) and
 
 ## [Unreleased]
 
-## [1.0.0] — 2024-08-30
+## [1.0.0] — 2026-08-30
 
 First stable release. The public API is now covered by Go's compatibility
 promise: no breaking changes in the `v1.x` series.
@@ -31,16 +31,49 @@ promise: no breaking changes in the `v1.x` series.
   sentinel-in-channel technique so it correctly orders with concurrent
   publishes.
 
-- **`emit.LogMiddleware[E]`** — built-in middleware that calls a log function
-  after each handler invocation with the event and error.
+- **`emit.LogMiddleware[E]`** — log after each handler invocation.
 
-- **`emit.RecoverMiddleware[E]`** — built-in middleware that catches panics
-  from the wrapped handler and converts them to errors. Composes with bus-level
-  `WithRecover`.
+- **`emit.RecoverMiddleware[E]`** — catch panics from the wrapped handler and
+  convert them to errors. Composes with bus-level `WithRecover`.
 
-- **`emit.RetryMiddleware[E]`** — built-in middleware that retries the wrapped
-  handler on error up to N times with a configurable delay. Respects context
-  cancellation between attempts.
+- **`emit.RetryMiddleware[E]`** — retry the wrapped handler on error up to N
+  times with a configurable delay. Respects context cancellation.
+
+- **`emit.FilterMiddleware[E]`** — skip the handler when a predicate returns
+  false. Applies to all subscriptions registered after `Use`.
+
+- **`emit.WithFilter[E]`** subscribe option — per-subscription predicate;
+  filtered events skip the entire middleware chain for that subscriber.
+
+- **`emit.DeadLetter[E]`** type + **`emit.DeadLetterMiddleware[E]`** — route
+  failed events to a dead-letter topic for inspection, alerting, or replay.
+  Combine with `RetryMiddleware` so dead-lettering only fires after retries
+  are exhausted.
+
+- **`emit.ThrottleMiddleware[E]`** — token-bucket rate limiter; drops events
+  and returns `ErrThrottled` when the bucket is empty. Non-blocking.
+
+- **`emit.DedupeMiddleware[E]`** — skip duplicate events (same key within a
+  configurable time window). Useful for idempotency on at-least-once delivery
+  paths.
+
+- **`emit.CircuitBreakerMiddleware[E]`** — open the circuit after N
+  consecutive failures; reject events with `ErrCircuitOpen` until a timeout
+  elapses, then probe with one request before closing again.
+
+- **`ErrThrottled`**, **`ErrCircuitOpen`** sentinel errors.
+
+- **`TypedTopic.SubscribeBatch`** — accumulate events and call a
+  `BatchHandlerFunc[E]` once either `batchSize` events have queued or
+  `flushInterval` elapses. Ideal for bulk database writes. Pending events are
+  flushed on `Unsubscribe` and `Bus.Close`.
+
+- **`emit/otel` sub-module** (`github.com/go-emit/emit/otel`) — optional
+  OpenTelemetry integration with zero impact on projects that don't use it:
+  - `NewMetrics(meter)` — `emit.Metrics` backed by OTel counters and a
+    handler-duration histogram.
+  - `TraceMiddleware[E](tracer, topicName)` — creates a span per handler
+    invocation; propagates trace context from the event's context.
 
 - **`emit/wire` sub-package** — lifecycle manager (`App`) and DI helpers:
   - `wire.New(opts...)` → `*App`
@@ -50,10 +83,26 @@ promise: no breaking changes in the `v1.x` series.
   - `App.WaitAsync(ctx)` — delegates to `Bus.WaitAsync`
   - `App.Close()` — unsubscribes all tracked subs then closes the bus
 
+### Fixed
+
+- Async handler panics without `WithRecover` no longer crash the worker
+  goroutine; they are caught, wrapped as `ErrHandlerPanic`, and delivered to
+  `WithErrorHandler`.
+
+- `Drain` no longer deadlocks when called concurrently with `Bus.Close`;
+  the wait loop now also selects on the worker's `stopCh`.
+
+- `RetryMiddleware` no longer leaks a timer goroutine when the context is
+  cancelled mid-sleep.
+
 ### Changed
 
 - `TypedTopic` internal async channel changed from `chan envelope[E]` to
   `chan item[E]` to support drain sentinels. **No public API change.**
+
+- `Stats` per-topic counters now use plain integer operations under the
+  existing mutex instead of redundant `atomic.AddInt64` / `atomic.LoadInt64`
+  calls. **No behaviour change.**
 
 ## [0.1.0] — 2024-08-29
 

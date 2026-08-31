@@ -911,6 +911,362 @@ func TestRetryMiddlewareRespectsContext(t *testing.T) {
 	}
 }
 
+// --- SubscribeBatch ---------------------------------------------------------
+
+func TestSubscribeBatchFlushOnSize(t *testing.T) {
+	b := emit.New()
+	topic := emit.NewTopic[int](b, "batch-size")
+
+	received := make(chan []int, 4)
+	topic.SubscribeBatch(func(_ context.Context, batch []int) error {
+		cp := make([]int, len(batch))
+		copy(cp, batch)
+		received <- cp
+		return nil
+	}, 3, time.Second)
+
+	for i := range 6 {
+		topic.Publish(context.Background(), i)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	var total int
+	for total < 6 {
+		select {
+		case batch := <-received:
+			total += len(batch)
+		case <-ctx.Done():
+			t.Fatalf("timed out; only received %d/6 events", total)
+		}
+	}
+	b.Close()
+}
+
+func TestSubscribeBatchFlushOnTimer(t *testing.T) {
+	b := emit.New()
+	topic := emit.NewTopic[int](b, "batch-timer")
+
+	received := make(chan []int, 2)
+	topic.SubscribeBatch(func(_ context.Context, batch []int) error {
+		cp := make([]int, len(batch))
+		copy(cp, batch)
+		received <- cp
+		return nil
+	}, 100, 50*time.Millisecond) // large batch size — flush must fire via timer
+
+	topic.Publish(context.Background(), 1)
+	topic.Publish(context.Background(), 2)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	select {
+	case batch := <-received:
+		if len(batch) != 2 {
+			t.Errorf("batch len = %d, want 2", len(batch))
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for timer-triggered flush")
+	}
+	b.Close()
+}
+
+func TestSubscribeBatchUnsubscribeFlushesPending(t *testing.T) {
+	b := emit.New()
+	topic := emit.NewTopic[int](b, "batch-unsub")
+
+	var flushed atomic.Int32
+	sub := topic.SubscribeBatch(func(_ context.Context, batch []int) error {
+		flushed.Add(int32(len(batch)))
+		return nil
+	}, 100, time.Second) // large size + long interval; flush only on unsubscribe
+
+	topic.Publish(context.Background(), 1)
+	topic.Publish(context.Background(), 2)
+
+	sub.Unsubscribe()
+	b.Close()
+
+	if flushed.Load() != 2 {
+		t.Errorf("flushed %d events on unsubscribe, want 2", flushed.Load())
+	}
+}
+
+func TestSubscribeBatchBusCloseFlushes(t *testing.T) {
+	b := emit.New()
+	topic := emit.NewTopic[int](b, "batch-close")
+
+	var flushed atomic.Int32
+	topic.SubscribeBatch(func(_ context.Context, batch []int) error {
+		flushed.Add(int32(len(batch)))
+		return nil
+	}, 100, time.Second)
+
+	topic.Publish(context.Background(), 1)
+	topic.Publish(context.Background(), 2)
+	topic.Publish(context.Background(), 3)
+
+	b.Close() // must flush pending batch before returning
+
+	if flushed.Load() != 3 {
+		t.Errorf("flushed %d events on Close, want 3", flushed.Load())
+	}
+}
+
+// --- FilterMiddleware -------------------------------------------------------
+
+func TestFilterMiddlewareSkips(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "filter-mw")
+
+	var count atomic.Int32
+	topic.Use(emit.FilterMiddleware[int](func(v int) bool { return v > 0 }))
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		count.Add(1)
+		return nil
+	})
+
+	topic.Publish(context.Background(), -1) // filtered
+	topic.Publish(context.Background(), 0)  // filtered
+	topic.Publish(context.Background(), 1)  // passes
+
+	if count.Load() != 1 {
+		t.Errorf("handler called %d times, want 1", count.Load())
+	}
+}
+
+// --- WithFilter -------------------------------------------------------------
+
+func TestWithFilterPerSubscription(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "with-filter")
+
+	var countA, countB atomic.Int32
+
+	// A only sees positive values.
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		countA.Add(1)
+		return nil
+	}, emit.WithFilter(func(v int) bool { return v > 0 }))
+
+	// B sees everything.
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		countB.Add(1)
+		return nil
+	})
+
+	topic.Publish(context.Background(), -1)
+	topic.Publish(context.Background(), 1)
+
+	if countA.Load() != 1 {
+		t.Errorf("filtered subscriber: got %d calls, want 1", countA.Load())
+	}
+	if countB.Load() != 2 {
+		t.Errorf("unfiltered subscriber: got %d calls, want 2", countB.Load())
+	}
+}
+
+// --- DeadLetterMiddleware ---------------------------------------------------
+
+func TestDeadLetterMiddleware(t *testing.T) {
+	b := newBus(t)
+	orders := emit.NewTopic[int](b, "dlq-orders")
+	dlq := emit.NewTopic[emit.DeadLetter[int]](b, "dlq-orders.dlq")
+
+	var dlqEvents []emit.DeadLetter[int]
+	dlq.Subscribe(func(_ context.Context, d emit.DeadLetter[int]) error {
+		dlqEvents = append(dlqEvents, d)
+		return nil
+	})
+
+	orders.Use(emit.DeadLetterMiddleware[int](dlq))
+	orders.Subscribe(func(_ context.Context, _ int) error {
+		return errors.New("always fail")
+	})
+
+	orders.Publish(context.Background(), 42)
+
+	if len(dlqEvents) != 1 {
+		t.Fatalf("dlq received %d events, want 1", len(dlqEvents))
+	}
+	if dlqEvents[0].Event != 42 {
+		t.Errorf("dlq event = %d, want 42", dlqEvents[0].Event)
+	}
+	if dlqEvents[0].Err == nil {
+		t.Error("dlq error should be non-nil")
+	}
+}
+
+func TestDeadLetterMiddlewareNoFireOnSuccess(t *testing.T) {
+	b := newBus(t)
+	orders := emit.NewTopic[int](b, "dlq-ok")
+	dlq := emit.NewTopic[emit.DeadLetter[int]](b, "dlq-ok.dlq")
+
+	var dlqCount atomic.Int32
+	dlq.Subscribe(func(_ context.Context, _ emit.DeadLetter[int]) error {
+		dlqCount.Add(1)
+		return nil
+	})
+
+	orders.Use(emit.DeadLetterMiddleware[int](dlq))
+	orders.Subscribe(func(_ context.Context, _ int) error { return nil })
+
+	orders.Publish(context.Background(), 1)
+
+	if dlqCount.Load() != 0 {
+		t.Errorf("dlq should not fire on success, got %d", dlqCount.Load())
+	}
+}
+
+// --- ThrottleMiddleware -----------------------------------------------------
+
+func TestThrottleMiddlewareAllowsBurst(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "throttle-burst")
+
+	var count atomic.Int32
+	topic.Use(emit.ThrottleMiddleware[int](10, 5)) // burst of 5
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		count.Add(1)
+		return nil
+	})
+
+	// First 5 should pass (burst), rest throttled.
+	for range 10 {
+		topic.Publish(context.Background(), 1)
+	}
+
+	if count.Load() > 5 {
+		t.Errorf("expected at most 5 (burst), got %d", count.Load())
+	}
+	if count.Load() == 0 {
+		t.Error("expected at least some events to pass")
+	}
+}
+
+func TestThrottleMiddlewareReturnsErrThrottled(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "throttle-err")
+
+	topic.Use(emit.ThrottleMiddleware[int](1, 1))
+	topic.Subscribe(func(_ context.Context, _ int) error { return nil })
+
+	topic.Publish(context.Background(), 1) // consumes the one token
+
+	// Next publish should be throttled.
+	err := topic.Publish(context.Background(), 2)
+	if !errors.Is(err, emit.ErrThrottled) {
+		t.Errorf("expected ErrThrottled, got %v", err)
+	}
+}
+
+// --- DedupeMiddleware -------------------------------------------------------
+
+func TestDedupeMiddlewareDropsDuplicates(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[string](b, "dedupe")
+
+	var count atomic.Int32
+	topic.Use(emit.DedupeMiddleware[string](
+		func(s string) string { return s },
+		time.Second,
+	))
+	topic.Subscribe(func(_ context.Context, _ string) error {
+		count.Add(1)
+		return nil
+	})
+
+	topic.Publish(context.Background(), "order-1")
+	topic.Publish(context.Background(), "order-1") // duplicate
+	topic.Publish(context.Background(), "order-2") // different key
+
+	if count.Load() != 2 {
+		t.Errorf("got %d calls, want 2 (order-1 once + order-2)", count.Load())
+	}
+}
+
+func TestDedupeMiddlewareAllowsAfterWindow(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[string](b, "dedupe-window")
+
+	var count atomic.Int32
+	topic.Use(emit.DedupeMiddleware[string](
+		func(s string) string { return s },
+		10*time.Millisecond,
+	))
+	topic.Subscribe(func(_ context.Context, _ string) error {
+		count.Add(1)
+		return nil
+	})
+
+	topic.Publish(context.Background(), "x")
+	time.Sleep(20 * time.Millisecond) // window expired
+	topic.Publish(context.Background(), "x") // should pass again
+
+	if count.Load() != 2 {
+		t.Errorf("got %d calls, want 2 (both after window expiry)", count.Load())
+	}
+}
+
+// --- CircuitBreakerMiddleware -----------------------------------------------
+
+func TestCircuitBreakerOpensAfterThreshold(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "cb-open")
+
+	topic.Use(emit.CircuitBreakerMiddleware[int](3, time.Hour))
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		return errors.New("fail")
+	})
+
+	// First 3 failures open the circuit.
+	for range 3 {
+		topic.Publish(context.Background(), 1)
+	}
+
+	// Circuit is now open — must return ErrCircuitOpen.
+	err := topic.Publish(context.Background(), 1)
+	if !errors.Is(err, emit.ErrCircuitOpen) {
+		t.Errorf("expected ErrCircuitOpen after threshold, got %v", err)
+	}
+}
+
+func TestCircuitBreakerClosesOnSuccess(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "cb-close")
+
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
+
+	topic.Use(emit.CircuitBreakerMiddleware[int](2, 10*time.Millisecond))
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		if shouldFail.Load() {
+			return errors.New("fail")
+		}
+		return nil
+	})
+
+	// Open the circuit.
+	topic.Publish(context.Background(), 1)
+	topic.Publish(context.Background(), 1)
+
+	// Wait for timeout, then let the probe succeed.
+	time.Sleep(20 * time.Millisecond)
+	shouldFail.Store(false)
+
+	// Probe should close the circuit.
+	if err := topic.Publish(context.Background(), 1); err != nil {
+		t.Errorf("probe should succeed, got %v", err)
+	}
+
+	// Circuit closed — normal publish must succeed.
+	if err := topic.Publish(context.Background(), 1); err != nil {
+		t.Errorf("after close: %v", err)
+	}
+}
+
 // --- metrics ----------------------------------------------------------------
 
 func TestStats(t *testing.T) {

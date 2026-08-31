@@ -52,6 +52,11 @@ import "context"
 // HandlerFunc is the signature every event handler must satisfy.
 type HandlerFunc[E any] func(ctx context.Context, event E) error
 
+// BatchHandlerFunc is the signature for handlers registered via
+// [TypedTopic.SubscribeBatch]. It receives a slice of events accumulated
+// within either a size limit or a time window, whichever fires first.
+type BatchHandlerFunc[E any] func(ctx context.Context, events []E) error
+
 // MiddlewareFunc wraps a HandlerFunc to add cross-cutting behaviour such as
 // logging, panic recovery, retrying, or tracing.
 //

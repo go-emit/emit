@@ -423,6 +423,23 @@ Call stack per invocation:
 LogMiddleware → RetryMiddleware → RecoverMiddleware → handler
 ```
 
+### Batch processing
+
+`SubscribeBatch` accumulates events and calls a single handler with a slice —
+ideal for database writers where one `INSERT ... VALUES (…),(…)` is far cheaper
+than N individual inserts.
+
+```go
+orders := emit.NewTopic[Order](bus, "order.placed")
+
+orders.SubscribeBatch(func(ctx context.Context, batch []Order) error {
+    return db.BulkInsert(ctx, batch)
+}, 100, 500*time.Millisecond) // flush at 100 events OR 500 ms, whichever first
+```
+
+The batch is flushed automatically on `Unsubscribe` and `Bus.Close` so no
+events are silently lost during shutdown.
+
 ### Built-in middleware
 
 | Middleware | Solves |
@@ -430,6 +447,12 @@ LogMiddleware → RetryMiddleware → RecoverMiddleware → handler
 | `LogMiddleware[E](fn)` | Observability without modifying every handler |
 | `RecoverMiddleware[E](onPanic)` | Stop a panicking handler from crashing the worker goroutine |
 | `RetryMiddleware[E](n, delay)` | Transient errors from databases, HTTP calls, queues |
+| `FilterMiddleware[E](predicate)` | Skip handler for events that don't match a condition (topic-wide) |
+| `WithFilter[E](predicate)` | Same as FilterMiddleware but per-subscription, not per-topic |
+| `DeadLetterMiddleware[E](dlq)` | Route failed events to a dead-letter topic after retries exhausted |
+| `ThrottleMiddleware[E](rps, burst)` | Rate-limit handler calls; drop excess events with `ErrThrottled` |
+| `DedupeMiddleware[E](keyFn, window)` | Drop duplicate events (same key) within a time window |
+| `CircuitBreakerMiddleware[E](n, timeout)` | Stop hammering a failing downstream; open circuit after N failures |
 
 ### Writing custom middleware
 
@@ -504,6 +527,44 @@ stopHTTP()
 bus.WaitAsync(shutdownCtx) // drain every topic
 bus.Close()
 ```
+
+---
+
+## `emit/otel` — OpenTelemetry integration
+
+`emit/otel` is a separate module so importing the core library never pulls in
+OTel dependencies for projects that don't use it.
+
+```
+go get github.com/go-emit/emit/otel@latest
+```
+
+### Metrics
+
+```go
+import otelemit "github.com/go-emit/emit/otel"
+
+meter := otel.GetMeterProvider().Meter("my-service")
+m, err := otelemit.NewMetrics(meter)
+bus := emit.New(emit.WithMetrics(m))
+```
+
+Records four instruments per topic: `emit.published`, `emit.handled`,
+`emit.dropped` (counters) and `emit.handler_duration` (histogram).
+
+### Tracing
+
+```go
+tracer := otel.GetTracerProvider().Tracer("my-service")
+
+orders := emit.NewTopic[Order](bus, "order.placed")
+orders.Use(otelemit.TraceMiddleware[Order](tracer, "order.placed"))
+```
+
+Creates a span named `"emit.handle order.placed"` for every handler invocation.
+The span inherits the trace context from the event's context (set by the
+publisher if it holds an active span), so traces span across the publish→handle
+boundary automatically.
 
 ---
 

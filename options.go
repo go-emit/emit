@@ -75,3 +75,21 @@ func WithPriority(p int) SubscribeOption {
 func WithErrorHandler(fn func(error)) SubscribeOption {
 	return func(c *subCfg) { c.onError = fn }
 }
+
+// WithFilter sets a per-subscription predicate. If predicate returns false
+// for an event, the handler (and its middleware chain) is skipped entirely —
+// no error is returned and other subscribers still receive the event.
+//
+// The filter is the outermost layer: it runs before any middleware registered
+// via [TypedTopic.Use], so a filtered event incurs no middleware overhead.
+//
+// Example: only handle high-value orders on this subscriber:
+//
+//	topic.Subscribe(handler, emit.WithFilter(func(o Order) bool {
+//	    return o.Total > 1000
+//	}))
+func WithFilter[E any](predicate func(E) bool) SubscribeOption {
+	return func(c *subCfg) {
+		c.filterFn = func(v any) bool { return predicate(v.(E)) }
+	}
+}

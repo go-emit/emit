@@ -23,6 +23,7 @@ type TypedTopic[E any] struct {
 	subs       []*sub[E]
 	next       atomic.Uint64
 	middleware []MiddlewareFunc[E]
+	batchStops []func() // stop funcs registered by SubscribeBatch; nilled on unsubscribe
 }
 
 // item is what flows through an async subscription's channel.
@@ -67,6 +68,7 @@ type subCfg struct {
 	timeout    time.Duration
 	priority   int
 	onError    func(error)
+	filterFn   func(any) bool // set by WithFilter; stored as func(any) to keep subCfg non-generic
 }
 
 const defaultBufSize = 64
@@ -259,6 +261,18 @@ func (t *TypedTopic[E]) addSub(handler HandlerFunc[E], once bool, opts ...Subscr
 	// lock — this is atomic with the insertion, so a concurrent Use + Subscribe
 	// can't race on t.middleware.
 	s.handler = applyMiddleware(handler, t.middleware)
+	// Wrap with filter AFTER middleware so the filter is outermost: a rejected
+	// event skips all middleware overhead entirely.
+	if cfg.filterFn != nil {
+		filterFn := cfg.filterFn
+		inner := s.handler
+		s.handler = func(ctx context.Context, event E) error {
+			if !filterFn(event) {
+				return nil
+			}
+			return inner(ctx, event)
+		}
+	}
 
 	pos := len(t.subs)
 	for i, existing := range t.subs {
@@ -439,10 +453,136 @@ func (t *TypedTopic[E]) stopAsync() {
 			asyncSubs = append(asyncSubs, s)
 		}
 	}
+	batchStops := make([]func(), len(t.batchStops))
+	copy(batchStops, t.batchStops)
 	t.mu.RUnlock()
 
 	for _, s := range asyncSubs {
 		s.closeStop()
+	}
+	for _, stop := range batchStops {
+		if stop != nil {
+			stop()
+		}
+	}
+}
+
+// SubscribeBatch registers a handler that receives events in batches.
+// The handler is called when either batchSize events have accumulated or
+// flushInterval elapses since the first event in the current batch,
+// whichever comes first.
+//
+// Batch processing is ideal for database write handlers where a single
+// bulk INSERT is far cheaper than one INSERT per event:
+//
+//	orders.SubscribeBatch(func(ctx context.Context, batch []Order) error {
+//	    return db.BulkInsert(ctx, batch)
+//	}, 100, 500*time.Millisecond)
+//
+// Events that arrive when the internal buffer (4×batchSize) is full are
+// dropped: [Metrics.Dropped] is called for each dropped event.
+// The batch handler always receives a context.Background() — events in a
+// batch originate from many different Publish calls.
+//
+// Call [Subscription.Unsubscribe] to stop the batch worker cleanly;
+// any events buffered at that point are flushed before the goroutine exits.
+func (t *TypedTopic[E]) SubscribeBatch(
+	handler BatchHandlerFunc[E],
+	batchSize int,
+	flushInterval time.Duration,
+) *Subscription {
+	if batchSize < 1 {
+		batchSize = 1
+	}
+	if flushInterval <= 0 {
+		flushInterval = time.Second
+	}
+
+	bufSize := batchSize * 4
+	ch := make(chan E, bufSize)
+
+	var stopOnce sync.Once
+	stopCh := make(chan struct{})
+	closeStop := func() { stopOnce.Do(func() { close(stopCh) }) }
+
+	// Register stop func so Bus.Close can shut this worker down.
+	t.mu.Lock()
+	idx := len(t.batchStops)
+	t.batchStops = append(t.batchStops, closeStop)
+	t.mu.Unlock()
+
+	t.bus.wg.Add(1)
+	go func() {
+		defer t.bus.wg.Done()
+		batch := make([]E, 0, batchSize)
+		timer := time.NewTimer(flushInterval)
+		defer timer.Stop()
+
+		flush := func() {
+			if len(batch) == 0 {
+				return
+			}
+			_ = handler(context.Background(), batch)
+			batch = batch[:0]
+		}
+
+		resetTimer := func() {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(flushInterval)
+		}
+
+		for {
+			select {
+			case e := <-ch:
+				batch = append(batch, e)
+				if len(batch) >= batchSize {
+					flush()
+					resetTimer()
+				}
+			case <-timer.C:
+				flush()
+				timer.Reset(flushInterval)
+			case <-stopCh:
+				// Drain remaining buffered events, then flush.
+				for {
+					select {
+					case e := <-ch:
+						batch = append(batch, e)
+					default:
+						flush()
+						return
+					}
+				}
+			}
+		}
+	}()
+
+	// Feeder: a lightweight sync handler that enqueues events to the batch channel.
+	feeder := t.Subscribe(func(_ context.Context, event E) error {
+		select {
+		case ch <- event:
+		default:
+			t.bus.opts.metrics.Dropped(t.name)
+		}
+		return nil
+	})
+
+	return &Subscription{
+		unsub: func() {
+			feeder.Unsubscribe()
+			closeStop()
+			// Nil out so stopAsync skips this entry.
+			t.mu.Lock()
+			if idx < len(t.batchStops) {
+				t.batchStops[idx] = nil
+			}
+			t.mu.Unlock()
+		},
 	}
 }
 

@@ -17,6 +17,14 @@ var (
 	// ErrBufferFull is sent to [WithErrorHandler] when an async handler's
 	// event buffer is full and an incoming event must be dropped.
 	ErrBufferFull = errors.New("emit: async buffer full, event dropped")
+
+	// ErrThrottled is returned by [ThrottleMiddleware] when the token bucket
+	// is empty and the event must be dropped for this handler.
+	ErrThrottled = errors.New("emit: event throttled by rate limiter")
+
+	// ErrCircuitOpen is returned by [CircuitBreakerMiddleware] when the
+	// circuit is open and the handler is not accepting events.
+	ErrCircuitOpen = errors.New("emit: circuit breaker is open")
 )
 
 // HandlerError records a single handler failure from a Publish call.
