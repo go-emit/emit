@@ -3,6 +3,7 @@ package emit
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"sync"
 	"time"
 )
@@ -217,6 +218,39 @@ func DedupeMiddleware[E any](keyFn func(E) string, window time.Duration) Middlew
 			}
 			mu.Unlock()
 
+			return next(ctx, event)
+		}
+	}
+}
+
+// TimeoutMiddleware returns a [MiddlewareFunc] that wraps each handler
+// invocation with a context deadline of d. The handler must respect
+// ctx.Done() to honour the timeout.
+//
+//	topic.Use(emit.TimeoutMiddleware[Order](500 * time.Millisecond))
+func TimeoutMiddleware[E any](d time.Duration) MiddlewareFunc[E] {
+	return func(next HandlerFunc[E]) HandlerFunc[E] {
+		return func(ctx context.Context, event E) error {
+			ctx, cancel := context.WithTimeout(ctx, d)
+			defer cancel()
+			return next(ctx, event)
+		}
+	}
+}
+
+// SamplingMiddleware returns a [MiddlewareFunc] that processes only a random
+// fraction of events. rate must be in [0.0, 1.0]: 1.0 passes every event,
+// 0.0 drops all events. Sampled-out events are silently skipped (nil returned).
+//
+// Useful for high-volume telemetry where processing every event is too expensive:
+//
+//	topic.Use(emit.SamplingMiddleware[TraceEvent](0.1)) // process 10%
+func SamplingMiddleware[E any](rate float64) MiddlewareFunc[E] {
+	return func(next HandlerFunc[E]) HandlerFunc[E] {
+		return func(ctx context.Context, event E) error {
+			if rand.Float64() >= rate {
+				return nil
+			}
 			return next(ctx, event)
 		}
 	}

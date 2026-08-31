@@ -10,4 +10,3 @@ require (
 )
 
 // Use the local core module during development; remove before tagging a release.
-replace github.com/go-emit/emit => ../

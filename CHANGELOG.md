@@ -8,6 +8,39 @@ This project follows [Semantic Versioning](https://semver.org/) and
 
 ## [Unreleased]
 
+## [1.1.0] — 2026-08-31
+
+### Added
+
+- **`emit.TimeoutMiddleware[E]`** — wraps each handler invocation with a
+  `context.WithTimeout`. Handlers that respect `ctx.Done()` will be cancelled
+  after the configured duration. Complements the existing per-subscription
+  `WithTimeout` option but applies to all subscriptions registered after `Use`.
+
+- **`emit.SamplingMiddleware[E]`** — randomly processes only a fraction of
+  events. Pass a rate in `[0.0, 1.0]`: `1.0` passes every event, `0.0` drops
+  all. Sampled-out events are silently skipped (nil returned). Useful for
+  high-volume telemetry topics where processing every event is too expensive.
+
+- **`emit.CorrelationMiddleware[E]`** — ensures every handler invocation
+  carries a correlation ID in its context. If the incoming context already
+  has one (set via `WithCorrelationID`) it propagates unchanged; otherwise
+  a new random 16-hex-character ID is injected. Retrieve the ID with
+  `emit.CorrelationID(ctx)`.
+
+- **`emit.CorrelationID(ctx)`** — extracts the correlation ID from a context.
+  Returns `""` if none is present.
+
+- **`emit.WithCorrelationID(ctx, id)`** — stores a correlation ID in a context
+  before calling Publish, so it flows through to all handlers.
+
+- **`emit.EventStore[E]`** — records events received on a topic and replays
+  them on demand. Create with `NewEventStore(capacity)`; subscribe its
+  `Handler()` to capture events; call `Replay(ctx, topic)` to republish the
+  stored history. Ring-buffer eviction when capacity is exceeded. Useful for
+  testing (seed a topic with known events), debugging (reprocess a production
+  snapshot), and event-sourcing patterns (rebuild derived state).
+
 ## [1.0.0] — 2026-08-30
 
 First stable release. The public API is now covered by Go's compatibility
@@ -116,6 +149,7 @@ Initial release.
 - `Metrics` interface, `Stats` in-memory implementation
 - Zero external dependencies; Go 1.22+
 
-[Unreleased]: https://github.com/go-emit/emit/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/go-emit/emit/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/go-emit/emit/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/go-emit/emit/compare/v0.1.0...v1.0.0
 [0.1.0]: https://github.com/go-emit/emit/releases/tag/v0.1.0

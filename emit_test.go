@@ -1297,3 +1297,211 @@ func TestStats(t *testing.T) {
 		t.Errorf("ByTopic[stats].Published = %d, want 2", ts.Published)
 	}
 }
+
+// --- TimeoutMiddleware ------------------------------------------------------
+
+func TestTimeoutMiddlewareFiresDeadline(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "timeout-mw")
+
+	topic.Use(emit.TimeoutMiddleware[int](20 * time.Millisecond))
+	topic.Subscribe(func(ctx context.Context, _ int) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+			return nil
+		}
+	})
+
+	err := topic.Publish(context.Background(), 1)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expected DeadlineExceeded, got %v", err)
+	}
+}
+
+func TestTimeoutMiddlewarePassesFastHandler(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "timeout-fast")
+
+	topic.Use(emit.TimeoutMiddleware[int](100 * time.Millisecond))
+	topic.Subscribe(func(_ context.Context, _ int) error { return nil })
+
+	if err := topic.Publish(context.Background(), 1); err != nil {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+// --- SamplingMiddleware -----------------------------------------------------
+
+func TestSamplingMiddlewareDropsAllAtRate0(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "sample-zero")
+
+	var count atomic.Int32
+	topic.Use(emit.SamplingMiddleware[int](0.0))
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		count.Add(1)
+		return nil
+	})
+
+	for range 20 {
+		topic.Publish(context.Background(), 1)
+	}
+
+	if count.Load() != 0 {
+		t.Errorf("rate=0 must drop all events, got %d calls", count.Load())
+	}
+}
+
+func TestSamplingMiddlewarePassesAllAtRate1(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "sample-all")
+
+	var count atomic.Int32
+	topic.Use(emit.SamplingMiddleware[int](1.0))
+	topic.Subscribe(func(_ context.Context, _ int) error {
+		count.Add(1)
+		return nil
+	})
+
+	const n = 20
+	for range n {
+		topic.Publish(context.Background(), 1)
+	}
+
+	if count.Load() != n {
+		t.Errorf("rate=1 must pass all events, got %d/%d", count.Load(), n)
+	}
+}
+
+// --- CorrelationMiddleware --------------------------------------------------
+
+func TestCorrelationMiddlewareInjectsID(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "corr-inject")
+
+	var got string
+	topic.Use(emit.CorrelationMiddleware[int]())
+	topic.Subscribe(func(ctx context.Context, _ int) error {
+		got = emit.CorrelationID(ctx)
+		return nil
+	})
+
+	topic.Publish(context.Background(), 1)
+
+	if got == "" {
+		t.Error("CorrelationMiddleware did not inject a correlation ID")
+	}
+}
+
+func TestCorrelationMiddlewarePreservesExisting(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "corr-preserve")
+
+	want := "trace-abc-123"
+	var got string
+	topic.Use(emit.CorrelationMiddleware[int]())
+	topic.Subscribe(func(ctx context.Context, _ int) error {
+		got = emit.CorrelationID(ctx)
+		return nil
+	})
+
+	ctx := emit.WithCorrelationID(context.Background(), want)
+	topic.Publish(ctx, 1)
+
+	if got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestCorrelationIDEmptyOnBareContext(t *testing.T) {
+	if id := emit.CorrelationID(context.Background()); id != "" {
+		t.Errorf("expected empty ID on bare context, got %q", id)
+	}
+}
+
+// --- EventStore -------------------------------------------------------------
+
+func TestEventStoreRecordsEvents(t *testing.T) {
+	b := newBus(t)
+	topic := emit.NewTopic[int](b, "store-record")
+
+	store := emit.NewEventStore[int](0)
+	topic.Subscribe(store.Handler())
+
+	for i := range 5 {
+		topic.Publish(context.Background(), i)
+	}
+
+	if store.Len() != 5 {
+		t.Fatalf("Len() = %d, want 5", store.Len())
+	}
+	events := store.Events()
+	for i, v := range events {
+		if v != i {
+			t.Errorf("events[%d] = %d, want %d", i, v, i)
+		}
+	}
+}
+
+func TestEventStoreReplay(t *testing.T) {
+	b := newBus(t)
+	src := emit.NewTopic[int](b, "store-src")
+	dst := emit.NewTopic[int](b, "store-dst")
+
+	store := emit.NewEventStore[int](0)
+	src.Subscribe(store.Handler())
+
+	for i := range 5 {
+		src.Publish(context.Background(), i)
+	}
+
+	var replayed []int
+	dst.Subscribe(func(_ context.Context, v int) error {
+		replayed = append(replayed, v)
+		return nil
+	})
+
+	if err := store.Replay(context.Background(), dst); err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+
+	if len(replayed) != 5 {
+		t.Fatalf("replayed %d events, want 5", len(replayed))
+	}
+	for i, v := range replayed {
+		if v != i {
+			t.Errorf("replayed[%d] = %d, want %d", i, v, i)
+		}
+	}
+}
+
+func TestEventStoreCapacityEvictsOldest(t *testing.T) {
+	store := emit.NewEventStore[int](3)
+	h := store.Handler()
+	for i := range 5 {
+		h(context.Background(), i)
+	}
+
+	events := store.Events()
+	if len(events) != 3 {
+		t.Fatalf("len = %d, want 3", len(events))
+	}
+	// 0 and 1 evicted; should keep 2, 3, 4.
+	if events[0] != 2 || events[1] != 3 || events[2] != 4 {
+		t.Errorf("events = %v, want [2 3 4]", events)
+	}
+}
+
+func TestEventStoreClear(t *testing.T) {
+	store := emit.NewEventStore[int](0)
+	h := store.Handler()
+	h(context.Background(), 1)
+	h(context.Background(), 2)
+	store.Clear()
+
+	if store.Len() != 0 {
+		t.Errorf("after Clear, Len() = %d, want 0", store.Len())
+	}
+}
